@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Multi-exchange market signals dashboard" />
+    <title>Multi-Exchange Terminal</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand"><span class="brand-dot"></span>Multi-Exchange Terminal</div>
+      <div class="status"><span id="connectionDot"></span><span id="connectionText">Подключение</span></div>
+    </header>
+    <main>
+      <aside>
+        <label>Биржа
+          <select id="exchange">
+            <option value="binance">Binance</option>
+            <option value="bybit">Bybit</option>
+            <option value="kraken">Kraken</option>
+            <option value="okx">OKX</option>
+            <option value="coinbase">Coinbase</option>
+          </select>
+        </label>
+        <label>Рынок
+          <select id="market">
+            <option value="spot">Spot</option>
+            <option value="futures">Futures</option>
+          </select>
+        </label>
+        <label>Инструмент
+          <input id="symbolSearch" placeholder="Поиск символа" />
+          <select id="symbol" size="9"></select>
+        </label>
+        <label>Интервал
+          <select id="interval">
+            <option value="15m">15 минут</option>
+            <option value="1h" selected>1 час</option>
+            <option value="4h">4 часа</option>
+            <option value="1d">1 день</option>
+          </select>
+        </label>
+        <button id="refresh">Обновить анализ</button>
+      </aside>
+      <section class="workspace">
+        <div class="notice" id="notice">Данные загружаются напрямую из публичных API выбранной биржи. Торговые ордера не отправляются.</div>
+        <div class="symbol-header">
+          <div>
+            <div id="symbolTitle">BTCUSDT</div>
+            <div class="price" id="price">—</div>
+          </div>
+          <div class="change" id="change">—</div>
+        </div>
+        <div class="chart-card"><canvas id="chart"></canvas></div>
+        <div class="grid">
+          <article>
+            <div class="card-label">Сигнал</div>
+            <div id="signal" class="signal neutral">—</div>
+            <div id="signalScore" class="muted">Score: —</div>
+          </article>
+          <article><div class="card-label">RSI (14)</div><div id="rsi" class="metric">—</div></article>
+          <article><div class="card-label">EMA 20 / 50</div><div id="emas" class="metric small">—</div></article>
+          <article><div class="card-label">ATR / MACD</div><div id="trend" class="metric small">—</div></article>
+          <article><div class="card-label">Стоп / Цель*</div><div id="levels" class="metric small">—</div></article>
+        </div>
+        <div class="disclaimer">* Расчетные уровни и сигналы — только для ознакомления, не являются финансовой рекомендацией.</div>
+      </section>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>
