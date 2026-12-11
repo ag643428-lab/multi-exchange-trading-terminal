@@ -44,6 +44,15 @@
         <button id="refresh">Обновить анализ</button>
       </aside>
       <section class="workspace">
+        <nav class="tabs" aria-label="Разделы терминала">
+          <button type="button" class="tab active" data-tab="overviewPanel">Обзор</button>
+          <button type="button" class="tab" data-tab="plannerPanel">План сделки</button>
+          <button type="button" class="tab" data-tab="scannerPanel">Сканер</button>
+          <button type="button" class="tab" data-tab="strategyPanel">Стратегии и бэктест</button>
+          <button type="button" class="tab" data-tab="autopilotPanel">Демо-автопилот</button>
+          <button type="button" class="tab" data-tab="journalPanel">Журнал</button>
+        </nav>
+        <div id="overviewPanel" class="view-panel active">
         <div class="notice" id="notice">Данные загружаются напрямую из публичных API выбранной биржи. Торговые ордера не отправляются.</div>
         <div class="symbol-header">
           <div>
@@ -68,7 +77,8 @@
           <div><strong class="setup-long">LONG · откат к EMA20</strong><span id="longSetup">—</span></div>
           <div><strong class="setup-short">SHORT · ретест EMA20</strong><span id="shortSetup">—</span></div>
         </div>
-        <section class="feature-section">
+        </div>
+        <section class="feature-section view-panel" id="plannerPanel">
           <div class="section-heading">
             <div>
               <h2>План сделки</h2>
@@ -101,7 +111,7 @@
           <button type="button" class="primary-button" id="addTrade">Сохранить план в журнал</button>
           <div class="muted note">Размер позиции считается из риска и расстояния до стопа; это расчётный план, ордер не выставляется. Тейки заданы на 1R/2R/3R и требуют ручного подтверждения. SHORT на Spot не исполняется — для короткой позиции нужен маржинальный или фьючерсный рынок.</div>
         </section>
-        <section class="feature-section">
+        <section class="feature-section view-panel" id="scannerPanel">
           <div class="section-heading">
             <div>
               <h2>Поиск ликвидных монет и сетапов</h2>
@@ -121,7 +131,61 @@
             </table>
           </div>
         </section>
-        <section class="feature-section">
+        <section class="feature-section view-panel" id="strategyPanel">
+          <div class="section-heading">
+            <div>
+              <h2>Сравнение стратегий</h2>
+              <p>Проверка на загруженных исторических свечах. Результаты прошлого не предсказывают прибыль.</p>
+            </div>
+            <button type="button" id="backtestButton">Запустить бэктест</button>
+          </div>
+          <div class="strategy-cards">
+            <article><strong>EMA Trend</strong><span>Пересечение EMA 9/21 по закрытым свечам.</span></article>
+            <article><strong>RSI Reversal</strong><span>Возврат RSI из зон перепроданности / перекупленности.</span></article>
+            <article><strong>Range Breakout</strong><span>Пробой максимума / минимума диапазона за 20 свечей.</span></article>
+          </div>
+          <div id="backtestStatus" class="muted">Бэктест включает комиссию 0.1% на вход и выход, риск 1% и цель 2R; не учитывает funding и проскальзывание. Используется не более 200 доступных свечей.</div>
+          <div class="calc-results backtest-results">
+            <div><span>Сделок суммарно</span><strong id="btTrades">—</strong></div>
+            <div><span>Средняя доходность 3 стратегий</span><strong id="btReturn">—</strong></div>
+            <div><span>Средняя доля прибыльных</span><strong id="btWinRate">—</strong></div>
+            <div><span>Худшая просадка</span><strong id="btDrawdown">—</strong></div>
+          </div>
+          <div id="strategyBreakdown" class="strategy-breakdown"></div>
+        </section>
+        <section class="feature-section view-panel" id="autopilotPanel">
+          <div class="section-heading">
+            <div>
+              <h2>Демо-автопилот</h2>
+              <p>Симулирует входы и выходы только на выбранной паре; не отправляет реальные ордера.</p>
+            </div>
+            <div class="autopilot-actions">
+              <button type="button" id="startAutopilot">Запустить</button>
+              <button type="button" class="secondary-button" id="stopAutopilot" disabled>Остановить</button>
+              <button type="button" class="secondary-button" id="resetPaper">Новый счёт</button>
+            </div>
+          </div>
+          <div class="calculator-fields autopilot-fields">
+            <label>Стратегия
+              <select id="autopilotStrategy">
+                <option value="ema">EMA Trend</option>
+                <option value="rsi">RSI Reversal</option>
+                <option value="breakout">Range Breakout</option>
+              </select>
+            </label>
+            <label>Демо-баланс (USDT)<input id="paperCapital" type="number" min="1" step="any" value="10000" /></label>
+            <label>Риск на сделку (%)<input id="paperRisk" type="number" min="0.1" max="10" step="0.1" value="1" /></label>
+          </div>
+          <div id="autopilotStatus" class="autopilot-status">Остановлен. Работает только пока эта вкладка открыта.</div>
+          <div class="calc-results">
+            <div><span>Виртуальный баланс</span><strong id="paperBalance">10 000 USDT</strong></div>
+            <div><span>Закрытых сделок</span><strong id="paperTrades">0</strong></div>
+            <div><span>Закрытый PnL</span><strong id="paperPnl">0 USDT</strong></div>
+            <div><span>Открытая позиция</span><strong id="paperPosition">Нет</strong></div>
+          </div>
+          <div class="muted note">Симуляция обрабатывает только закрытые свечи и сохраняет сделки в журнал этого браузера. Для непрерывного теста держите вкладку открытой. Результаты зависят от доступности публичного API и не включают funding.</div>
+        </section>
+        <section class="feature-section view-panel" id="journalPanel">
           <div class="section-heading">
             <div>
               <h2>Журнал сделок</h2>
@@ -132,8 +196,8 @@
           <div id="journalStatus" class="muted"></div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Дата / пара</th><th>Сторона</th><th>Вход / SL</th><th>TP1 / TP2 / TP3</th><th>Размер / риск</th><th>Статус тейков</th><th></th></tr></thead>
-              <tbody id="journalRows"><tr><td colspan="7" class="muted">Сделок пока нет</td></tr></tbody>
+              <thead><tr><th>Дата / пара</th><th>Источник / стратегия</th><th>Сторона</th><th>Вход / SL</th><th>TP1 / TP2 / TP3</th><th>Размер / риск</th><th>Статус тейков</th><th>Выход / PnL</th><th></th></tr></thead>
+              <tbody id="journalRows"><tr><td colspan="9" class="muted">Сделок пока нет</td></tr></tbody>
             </table>
           </div>
         </section>

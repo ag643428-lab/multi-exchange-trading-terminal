@@ -11,7 +11,19 @@ let tradeSide = "BUY";
 let activeAnalysis = null;
 let currentPlan = null;
 const JOURNAL_KEY = "multiExchangeTradeJournal";
+const PAPER_KEY = "multiExchangePaperAccount";
+const FEE_RATE = 0.001;
 let journalStorageError = "";
+let autopilotTimer = null;
+let autopilotBusy = false;
+let autopilotActive = false;
+let paperAccount = null;
+
+const strategyNames = {
+  ema: "EMA Trend",
+  rsi: "RSI Reversal",
+  breakout: "Range Breakout",
+};
 
 const fallbacks = {
   binance: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"],
@@ -311,7 +323,7 @@ function renderJournal() {
     ? `Ошибка доступа к локальному журналу: ${journalStorageError}`
     : `${trades.length} записей · сохранено только в этом браузере`;
   if (!trades.length) {
-    rows.innerHTML = '<tr><td colspan="7" class="muted">Сделок пока нет</td></tr>';
+    rows.innerHTML = '<tr><td colspan="8" class="muted">Сделок пока нет</td></tr>';
     return;
   }
   rows.innerHTML = trades.map(trade => {
@@ -322,13 +334,21 @@ function renderJournal() {
     const buttons = trade.targets.map((_, index) =>
       `<button type="button" data-trade-id="${escapeHtml(trade.id)}" data-tp-index="${index}" aria-pressed="${trade.hits[index]}" title="${trade.hitAt?.[index] ? `Отмечен ${new Date(trade.hitAt[index]).toLocaleString("ru-RU")}` : ""}">${trade.hits[index] ? `TP${index + 1} достигнут` : `Отметить TP${index + 1}`}</button>`
     ).join("");
+    const source = trade.source === "autopilot"
+      ? `<span class="strategy-tag">${escapeHtml(strategyNames[trade.strategy] || trade.strategy)}</span><br>${trade.state === "closed" ? "Закрыта демо" : "Открыта демо"}`
+      : "Ручной план";
+    const result = trade.state === "closed"
+      ? `${escapeHtml(formatPrice(trade.exitPrice))}<br><span class="${trade.resultPnl >= 0 ? "positive" : "negative"}">${escapeHtml(formatPrice(trade.resultPnl))} USDT</span>`
+      : trade.state === "open" ? "Виртуально открыта" : "Ожидает исполнения";
     return `<tr>
       <td>${escapeHtml(date)}<br>${escapeHtml(trade.exchange)} · ${escapeHtml(trade.symbol)} · ${escapeHtml(trade.market)}</td>
+      <td>${source}</td>
       <td class="${trade.side === "BUY" ? "positive" : "negative"}">${trade.side === "BUY" ? "LONG" : "SHORT"} · ${escapeHtml(trade.leverage)}×</td>
       <td>${escapeHtml(formatPrice(trade.entry))}<br>SL ${escapeHtml(formatPrice(trade.stop))}</td>
       <td>${targets}</td>
       <td>${escapeHtml(formatPrice(trade.quantity))}<br>Риск ${escapeHtml(formatPrice(trade.riskAmount))} USDT</td>
       <td>${buttons}</td>
+      <td>${result}</td>
       <td><button type="button" data-delete-trade="${escapeHtml(trade.id)}">Удалить</button></td>
     </tr>`;
   }).join("");
@@ -480,6 +500,396 @@ function formatPrice(value) {
   return Number(value).toLocaleString("ru-RU", { maximumFractionDigits: 8 });
 }
 
+function rsiSeries(values, period = 14) {
+  const result = Array(values.length).fill(50);
+  if (values.length <= period) return result;
+  let averageGain = 0;
+  let averageLoss = 0;
+  for (let i = 1; i <= period; i++) {
+    const change = values[i] - values[i - 1];
+    averageGain += Math.max(change, 0);
+    averageLoss += Math.max(-change, 0);
+  }
+  averageGain /= period;
+  averageLoss /= period;
+  result[period] = averageLoss === 0 ? 100 : 100 - 100 / (1 + averageGain / averageLoss);
+  for (let i = period + 1; i < values.length; i++) {
+    const change = values[i] - values[i - 1];
+    averageGain = (averageGain * (period - 1) + Math.max(change, 0)) / period;
+    averageLoss = (averageLoss * (period - 1) + Math.max(-change, 0)) / period;
+    result[i] = averageLoss === 0 ? 100 : 100 - 100 / (1 + averageGain / averageLoss);
+  }
+  return result;
+}
+
+function atrAt(candles, index, period = 14) {
+  if (index < 1) return candles[0][2] - candles[0][3];
+  let value = candles[0][2] - candles[0][3];
+  for (let i = 1; i <= index; i++) {
+    const candle = candles[i];
+    const previousClose = candles[i - 1][4];
+    const range = Math.max(candle[2] - candle[3], Math.abs(candle[2] - previousClose), Math.abs(candle[3] - previousClose));
+    value = i < period ? (value * (i - 1) + range) / i : (value * (period - 1) + range) / period;
+  }
+  return value;
+}
+
+function strategySignal(strategy, candles, index = candles.length - 2) {
+  if (index < 25 || !candles[index - 1]) return "WAIT";
+  const closes = candles.slice(0, index + 1).map(candle => candle[4]);
+  if (strategy === "ema") {
+    const fast = ema(closes, 9);
+    const slow = ema(closes, 21);
+    if (fast[index - 1] <= slow[index - 1] && fast[index] > slow[index]) return "BUY";
+    if (fast[index - 1] >= slow[index - 1] && fast[index] < slow[index]) return "SELL";
+    return "WAIT";
+  }
+  if (strategy === "rsi") {
+    const rsi = rsiSeries(closes);
+    if (rsi[index - 1] <= 30 && rsi[index] > 30) return "BUY";
+    if (rsi[index - 1] >= 70 && rsi[index] < 70) return "SELL";
+    return "WAIT";
+  }
+  if (strategy === "breakout") {
+    const first = Math.max(0, index - 20);
+    const range = candles.slice(first, index);
+    const previousRange = candles.slice(Math.max(0, index - 21), index - 1);
+    const high = Math.max(...range.map(candle => candle[2]));
+    const low = Math.min(...range.map(candle => candle[3]));
+    const previousHigh = Math.max(...previousRange.map(candle => candle[2]));
+    const previousLow = Math.min(...previousRange.map(candle => candle[3]));
+    if (candles[index][4] > high && candles[index - 1][4] <= previousHigh) return "BUY";
+    if (candles[index][4] < low && candles[index - 1][4] >= previousLow) return "SELL";
+  }
+  return "WAIT";
+}
+
+function backtestStrategy(strategy, candles) {
+  if (candles.length < 60) throw new Error("Для бэктеста нужно минимум 60 свечей");
+  let balance = 10000;
+  let peak = balance;
+  let maxDrawdown = 0;
+  let position = null;
+  const closed = [];
+  const closePosition = (exitPrice, reason) => {
+    const direction = position.side === "BUY" ? 1 : -1;
+    const gross = (exitPrice - position.entry) * direction * position.quantity;
+    const fee = (position.entry + exitPrice) * position.quantity * FEE_RATE;
+    const pnl = gross - fee;
+    balance += pnl;
+    closed.push({ pnl, reason });
+    peak = Math.max(peak, balance);
+    maxDrawdown = Math.max(maxDrawdown, (peak - balance) / peak);
+    position = null;
+  };
+  for (let i = 50; i < candles.length; i++) {
+    const candle = candles[i];
+    if (position) {
+      const stopped = position.side === "BUY" ? candle[3] <= position.stop : candle[2] >= position.stop;
+      const targeted = position.side === "BUY" ? candle[2] >= position.target : candle[3] <= position.target;
+      if (stopped) closePosition(position.stop, "SL");
+      else if (targeted) closePosition(position.target, "TP");
+      else {
+        const signal = strategySignal(strategy, candles, i - 1);
+        if ((position.side === "BUY" && signal === "SELL") || (position.side === "SELL" && signal === "BUY")) {
+          closePosition(candle[1], "reversal");
+        }
+      }
+    }
+    if (!position) {
+      const side = strategySignal(strategy, candles, i - 1);
+      if (side === "WAIT") continue;
+      const entry = candle[1];
+      const distance = Math.max(atrAt(candles, i - 1) * 1.5, entry * 0.0001);
+      const riskBudget = balance * 0.01;
+      const quantity = Math.min(riskBudget / distance, balance / entry);
+      if (!Number.isFinite(quantity) || quantity <= 0) continue;
+      position = {
+        side,
+        entry,
+        quantity,
+        stop: entry + (side === "BUY" ? -distance : distance),
+        target: entry + (side === "BUY" ? 2 * distance : -2 * distance),
+      };
+    }
+  }
+  if (position) closePosition(candles.at(-1)[4], "end");
+  const wins = closed.filter(trade => trade.pnl > 0).length;
+  return {
+    trades: closed.length,
+    returnPercent: (balance / 10000 - 1) * 100,
+    winRate: closed.length ? wins / closed.length * 100 : 0,
+    maxDrawdown: maxDrawdown * 100,
+  };
+}
+
+function renderBacktest(reports) {
+  const count = reports.reduce((sum, item) => sum + item.result.trades, 0);
+  const average = key => reports.reduce((sum, item) => sum + item.result[key], 0) / reports.length;
+  document.querySelector("#btTrades").textContent = String(count);
+  document.querySelector("#btReturn").textContent = `${average("returnPercent").toFixed(2)}% в среднем`;
+  document.querySelector("#btWinRate").textContent = `${average("winRate").toFixed(1)}% в среднем`;
+  document.querySelector("#btDrawdown").textContent = `${Math.max(...reports.map(item => item.result.maxDrawdown)).toFixed(2)}% худшая`;
+  document.querySelector("#strategyBreakdown").innerHTML = reports.map(({ strategy, result }) =>
+    `<div class="strategy-result"><strong>${strategyNames[strategy]}</strong><span>${result.trades} сделок · ${result.returnPercent >= 0 ? "+" : ""}${result.returnPercent.toFixed(2)}% · win ${result.winRate.toFixed(1)}% · DD ${result.maxDrawdown.toFixed(2)}%</span></div>`
+  ).join("");
+}
+
+async function runBacktests() {
+  const button = document.querySelector("#backtestButton");
+  button.disabled = true;
+  document.querySelector("#backtestStatus").textContent = "Загружаю свечи выбранной пары…";
+  try {
+    const candles = await fetchCandles(symbolSelect.value);
+    const reports = Object.keys(strategyNames).map(strategy => ({
+      strategy,
+      result: backtestStrategy(strategy, candles),
+    }));
+    renderBacktest(reports);
+    document.querySelector("#backtestStatus").textContent =
+      `Проверено ${candles.length} свечей ${currentExchange()} ${symbolSelect.value} · ${intervalSelect.value}. Комиссия ${FEE_RATE * 100}% на каждую сторону; одна позиция одновременно.`;
+  } catch (error) {
+    document.querySelector("#backtestStatus").textContent = `Бэктест не выполнен: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function readPaperAccount() {
+  try {
+    const account = JSON.parse(localStorage.getItem(PAPER_KEY) || "null");
+    if (account && Number.isFinite(account.balance) && Number.isFinite(account.startingBalance)) return account;
+  } catch (error) {
+    document.querySelector("#autopilotStatus").textContent = `Не удалось загрузить демо-счёт: ${error.message}`;
+  }
+  return null;
+}
+
+function savePaperAccount() {
+  try {
+    localStorage.setItem(PAPER_KEY, JSON.stringify(paperAccount));
+    return true;
+  } catch (error) {
+    document.querySelector("#autopilotStatus").textContent = `Не удалось сохранить демо-счёт: ${error.message}`;
+    return false;
+  }
+}
+
+function paperTrades() {
+  return readJournal().filter(trade => trade.source === "autopilot");
+}
+
+function updatePaperSummary() {
+  const trades = paperTrades();
+  const closed = trades.filter(trade => trade.state === "closed");
+  const account = paperAccount || readPaperAccount();
+  const pnl = (account?.balance ?? 10000) - (account?.startingBalance ?? 10000);
+  document.querySelector("#paperBalance").textContent = `${formatPrice(account?.balance ?? 10000)} USDT`;
+  document.querySelector("#paperTrades").textContent = String(closed.length);
+  document.querySelector("#paperPnl").textContent = `${pnl >= 0 ? "+" : ""}${formatPrice(pnl)} USDT`;
+  const open = trades.find(trade => trade.state === "open");
+  document.querySelector("#paperPosition").textContent = open
+    ? `${open.side === "BUY" ? "LONG" : "SHORT"} ${open.symbol}`
+    : "Нет";
+}
+
+function setAutopilotStatus(text, running = autopilotActive) {
+  const status = document.querySelector("#autopilotStatus");
+  status.textContent = text;
+  status.classList.toggle("running", running);
+  document.querySelector("#startAutopilot").disabled = running;
+  document.querySelector("#stopAutopilot").disabled = !running;
+}
+
+function closePaperTrade(trade, exitPrice, reason) {
+  const direction = trade.side === "BUY" ? 1 : -1;
+  const gross = (exitPrice - trade.entry) * direction * trade.quantity;
+  const fee = (trade.entry + exitPrice) * trade.quantity * FEE_RATE;
+  trade.resultPnl = gross - fee;
+  trade.exitPrice = exitPrice;
+  trade.exitReason = reason;
+  trade.closedAt = new Date().toISOString();
+  trade.state = "closed";
+  paperAccount.balance += trade.resultPnl;
+  paperAccount.openTradeId = null;
+}
+
+async function processAutopilotCandle() {
+  if (autopilotBusy || !autopilotActive) return;
+  autopilotBusy = true;
+  try {
+    const symbol = symbolSelect.value;
+    if (!symbol) throw new Error("Выберите инструмент");
+    const context = `${currentExchange()}:${currentMarket()}:${symbol}:${intervalSelect.value}`;
+    if (context !== paperAccount.context) {
+      autopilotActive = false;
+      if (autopilotTimer) window.clearInterval(autopilotTimer);
+      autopilotTimer = null;
+      setAutopilotStatus("Автопилот остановлен: биржа, пара или интервал изменились.", false);
+      return;
+    }
+    const candles = await fetchCandles(symbol);
+    const closedCandles = candles.slice(0, -1);
+    if (closedCandles.length < 60) throw new Error("Недостаточно закрытых свечей");
+    const candle = closedCandles.at(-1);
+    if (paperAccount.lastCandle === candle[0]) return;
+    const journal = readJournal();
+    let openTrade = journal.find(trade => trade.id === paperAccount.openTradeId && trade.state === "open");
+    const strategy = paperAccount.strategy;
+    const entrySignal = strategySignal(strategy, closedCandles, closedCandles.length - 1);
+    const managementSignal = openTrade
+      ? strategySignal(openTrade.strategy, closedCandles, closedCandles.length - 1)
+      : entrySignal;
+    if (openTrade) {
+      const stopped = openTrade.side === "BUY" ? candle[3] <= openTrade.stop : candle[2] >= openTrade.stop;
+      if (stopped) {
+        closePaperTrade(openTrade, openTrade.stop, "SL");
+      } else {
+        openTrade.targets.forEach((target, index) => {
+          const reached = openTrade.side === "BUY" ? candle[2] >= target : candle[3] <= target;
+          if (reached) {
+            openTrade.hits[index] = true;
+            openTrade.hitAt[index] ||= new Date(candle[0]).toISOString();
+          }
+        });
+        if (openTrade.hits[2]) closePaperTrade(openTrade, openTrade.targets[2], "TP3");
+        else if ((openTrade.side === "BUY" && managementSignal === "SELL") || (openTrade.side === "SELL" && managementSignal === "BUY")) {
+          closePaperTrade(openTrade, candle[4], "разворот сигнала");
+        }
+      }
+    }
+    if (!paperAccount.openTradeId && entrySignal !== "WAIT") {
+      const entry = candle[4];
+      const stopDistance = Math.max(atrAt(closedCandles, closedCandles.length - 1) * 1.5, entry * 0.0001);
+      const desiredRisk = paperAccount.balance * paperAccount.riskPercent / 100;
+      const leverage = currentMarket() === "futures" ? Number(document.querySelector("#leverage").value) || 1 : 1;
+      const quantity = Math.min(desiredRisk / stopDistance, paperAccount.balance * leverage / entry);
+      const direction = entrySignal === "BUY" ? 1 : -1;
+      const trade = {
+        id: `paper-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        createdAt: new Date(candle[0]).toISOString(),
+        exchange: currentExchange(), market: currentMarket(), symbol, side: entrySignal,
+        strategy, source: "autopilot", state: "open", entry,
+        stop: entry - direction * stopDistance,
+        targets: [1, 2, 3].map(r => entry + direction * stopDistance * r),
+        quantity, riskAmount: quantity * stopDistance, leverage,
+        hits: [false, false, false], hitAt: {},
+      };
+      journal.unshift(trade);
+      paperAccount.openTradeId = trade.id;
+    }
+    paperAccount.lastCandle = candle[0];
+    if (!saveJournal(journal) || !savePaperAccount()) throw new Error(journalStorageError || "Не удалось сохранить состояние симуляции");
+    renderJournal();
+    updatePaperSummary();
+    setAutopilotStatus(`${strategyNames[strategy]} · обработана закрытая свеча ${new Date(candle[0]).toLocaleString("ru-RU")}`);
+  } catch (error) {
+    autopilotActive = false;
+    if (autopilotTimer) window.clearInterval(autopilotTimer);
+    autopilotTimer = null;
+    setAutopilotStatus(`Автопилот остановлен: ${error.message}`, false);
+  } finally {
+    autopilotBusy = false;
+  }
+}
+
+async function startAutopilot() {
+  const startingBalance = Number(document.querySelector("#paperCapital").value);
+  const riskPercent = Number(document.querySelector("#paperRisk").value);
+  if (!Number.isFinite(startingBalance) || startingBalance <= 0 || !Number.isFinite(riskPercent) || riskPercent < 0.1 || riskPercent > 10) {
+    setAutopilotStatus("Проверьте демо-баланс и риск (0.1–10%).", false);
+    return;
+  }
+  const oldAccount = readPaperAccount();
+  const context = `${currentExchange()}:${currentMarket()}:${symbolSelect.value}:${intervalSelect.value}`;
+  paperAccount = oldAccount || {
+    balance: startingBalance,
+    startingBalance,
+    riskPercent,
+    strategy: document.querySelector("#autopilotStrategy").value,
+    openTradeId: null,
+    lastCandle: null,
+    context,
+  };
+  const existingOpenTrade = paperTrades().find(trade => trade.id === paperAccount.openTradeId && trade.state === "open");
+  if (paperAccount.openTradeId && !existingOpenTrade) paperAccount.openTradeId = null;
+  if (existingOpenTrade && paperAccount.context !== context) {
+    setAutopilotStatus(`Сначала выберите открытую демо-позицию: ${existingOpenTrade.exchange} · ${existingOpenTrade.symbol} · ${existingOpenTrade.market}.`, false);
+    return;
+  }
+  if (paperAccount.context !== context) {
+    paperAccount.context = context;
+    paperAccount.lastCandle = null;
+  }
+  paperAccount.riskPercent = riskPercent;
+  paperAccount.strategy = document.querySelector("#autopilotStrategy").value;
+  if (!oldAccount) paperAccount.balance = startingBalance;
+  if (!savePaperAccount()) return;
+  autopilotActive = true;
+  setAutopilotStatus(`Подключаю ${currentExchange()} · ${symbolSelect.value}…`);
+  try {
+    const candles = await fetchCandles(symbolSelect.value);
+    const closedCandles = candles.slice(0, -1);
+    if (closedCandles.length < 60) throw new Error("Недостаточно закрытых свечей");
+    if (!paperAccount.lastCandle && !paperAccount.openTradeId) {
+      paperAccount.lastCandle = closedCandles.at(-1)[0];
+      savePaperAccount();
+    } else {
+      await processAutopilotCandle();
+    }
+  } catch (error) {
+    autopilotActive = false;
+    setAutopilotStatus(`Не удалось запустить: ${error.message}`, false);
+    return;
+  }
+  if (!autopilotActive) return;
+  setAutopilotStatus(`Запущен · ${strategyNames[paperAccount.strategy]} · ${symbolSelect.value} · ждёт следующую закрытую свечу`);
+  autopilotTimer = window.setInterval(processAutopilotCandle, 20000);
+  updatePaperSummary();
+}
+
+function stopAutopilot() {
+  autopilotActive = false;
+  if (autopilotTimer) window.clearInterval(autopilotTimer);
+  autopilotTimer = null;
+  setAutopilotStatus("Остановлен. Виртуальная позиция, если есть, остаётся в журнале.", false);
+}
+
+function resetPaperAccount() {
+  if (autopilotActive) {
+    setAutopilotStatus("Сначала остановите автопилот.", true);
+    return;
+  }
+  if (paperTrades().some(trade => trade.state === "open")) {
+    setAutopilotStatus("Нельзя сбросить счёт с открытой демо-позицией. Возобновите симуляцию и дождитесь её закрытия.", false);
+    return;
+  }
+  if (!window.confirm("Создать новый виртуальный счёт? История сделок останется в журнале.")) return;
+  try {
+    localStorage.removeItem(PAPER_KEY);
+    paperAccount = null;
+    updatePaperSummary();
+    setAutopilotStatus("Счёт сброшен. Новый демо-баланс задайте перед запуском.", false);
+  } catch (error) {
+    setAutopilotStatus(`Не удалось сбросить счёт: ${error.message}`, false);
+  }
+}
+
+function stopAutopilotForContextChange() {
+  if (autopilotActive) stopAutopilot();
+}
+
+function setActiveTab(panelId) {
+  document.querySelectorAll(".tab").forEach(button => {
+    button.classList.toggle("active", button.dataset.tab === panelId);
+  });
+  document.querySelectorAll(".view-panel").forEach(panel => {
+    panel.classList.toggle("active", panel.id === panelId);
+  });
+  if (panelId === "journalPanel") renderJournal();
+  if (panelId === "autopilotPanel") updatePaperSummary();
+}
+
 function drawChart(candles) {
   const rect = canvas.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
@@ -586,6 +996,7 @@ async function refresh() {
 }
 
 exchangeSelect.addEventListener("change", async () => {
+  stopAutopilotForContextChange();
   const noFutures = ["kraken", "coinbase"].includes(currentExchange());
   const futuresOption = marketSelect.querySelector('option[value="futures"]');
   futuresOption.disabled = noFutures;
@@ -595,14 +1006,24 @@ exchangeSelect.addEventListener("change", async () => {
   refresh();
 });
 marketSelect.addEventListener("change", async () => {
+  stopAutopilotForContextChange();
   syncLeverageInput();
   await fetchSymbols();
   refresh();
 });
 symbolSearch.addEventListener("input", renderSymbols);
-symbolSelect.addEventListener("change", refresh);
-intervalSelect.addEventListener("change", refresh);
+symbolSelect.addEventListener("change", () => {
+  stopAutopilotForContextChange();
+  refresh();
+});
+intervalSelect.addEventListener("change", () => {
+  stopAutopilotForContextChange();
+  refresh();
+});
 document.querySelector("#refresh").addEventListener("click", refresh);
+document.querySelectorAll(".tab").forEach(button => {
+  button.addEventListener("click", () => setActiveTab(button.dataset.tab));
+});
 document.querySelectorAll(".direction").forEach(button => {
   button.addEventListener("click", () => {
     tradeSide = button.dataset.side;
@@ -622,9 +1043,14 @@ document.querySelectorAll(".direction").forEach(button => {
 });
 document.querySelector("#addTrade").addEventListener("click", addPlanToJournal);
 document.querySelector("#scanButton").addEventListener("click", scanMarket);
+document.querySelector("#backtestButton").addEventListener("click", runBacktests);
+document.querySelector("#startAutopilot").addEventListener("click", startAutopilot);
+document.querySelector("#stopAutopilot").addEventListener("click", stopAutopilot);
+document.querySelector("#resetPaper").addEventListener("click", resetPaperAccount);
 document.querySelector("#scannerRows").addEventListener("click", event => {
   const button = event.target.closest("[data-scan-symbol]");
   if (!button) return;
+  stopAutopilotForContextChange();
   const symbol = button.dataset.scanSymbol;
   if (!symbols.includes(symbol)) symbols.unshift(symbol);
   symbolSearch.value = symbol;
@@ -633,8 +1059,10 @@ document.querySelector("#scannerRows").addEventListener("click", event => {
   refresh();
 });
 document.querySelector("#clearJournal").addEventListener("click", () => {
-  if (readJournal().length && window.confirm("Удалить все записи журнала из этого браузера?")) {
-    if (!saveJournal([])) return;
+  const trades = readJournal();
+  if (trades.length && window.confirm("Удалить планы и завершённые записи? Открытые демо-сделки останутся в журнале.")) {
+    const activeTrades = trades.filter(trade => trade.source === "autopilot" && trade.state === "open");
+    if (!saveJournal(activeTrades)) return;
     renderJournal();
   }
 });
@@ -653,11 +1081,17 @@ document.querySelector("#journalRows").addEventListener("click", event => {
     if (!saveJournal(trades)) return;
     renderJournal();
   } else if (deleteButton) {
+    const selected = trades.find(item => item.id === deleteButton.dataset.deleteTrade);
+    if (selected?.source === "autopilot" && selected.state === "open") {
+      document.querySelector("#journalStatus").textContent = "Нельзя удалить открытую демо-сделку. Сначала остановите и дождитесь её закрытия по правилам стратегии.";
+      return;
+    }
     if (!saveJournal(trades.filter(item => item.id !== deleteButton.dataset.deleteTrade))) return;
     renderJournal();
   }
 });
 renderJournal();
+updatePaperSummary();
 syncLeverageInput();
 calcPlan();
 window.addEventListener("resize", () => drawChart(window.lastCandles || []));
