@@ -7,6 +7,11 @@ const canvas = document.querySelector("#chart");
 const notice = document.querySelector("#notice");
 let symbols = [];
 let requestId = 0;
+let tradeSide = "BUY";
+let activeAnalysis = null;
+let currentPlan = null;
+const JOURNAL_KEY = "multiExchangeTradeJournal";
+let journalStorageError = "";
 
 const fallbacks = {
   binance: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"],
@@ -44,6 +49,17 @@ function queryUrl(base, path, params = {}) {
 
 function currentExchange() { return exchangeSelect.value; }
 function currentMarket() { return marketSelect.value; }
+function syncLeverageInput() {
+  const spot = currentMarket() === "spot";
+  const leverageInput = document.querySelector("#leverage");
+  if (spot) leverageInput.value = "1";
+  leverageInput.disabled = spot;
+}
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, character => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[character]);
+}
 
 async function fetchSymbols() {
   const exchange = currentExchange();
@@ -96,7 +112,7 @@ function renderSymbols() {
     list = [...first, ...list.filter(symbol => !first.includes(symbol))];
   }
   list = list.slice(0, 80);
-  symbolSelect.innerHTML = list.map(symbol => `<option value="${symbol}">${symbol}</option>`).join("");
+  symbolSelect.innerHTML = list.map(symbol => `<option value="${escapeHtml(symbol)}">${escapeHtml(symbol)}</option>`).join("");
   if (list.length) symbolSelect.value = list[0];
 }
 
@@ -206,6 +222,260 @@ function analyze(candles) {
   };
 }
 
+function readJournal() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(JOURNAL_KEY) || "[]");
+    return Array.isArray(stored) ? stored : [];
+  } catch (error) {
+    journalStorageError = error.message;
+    return [];
+  }
+}
+
+function saveJournal(trades) {
+  try {
+    localStorage.setItem(JOURNAL_KEY, JSON.stringify(trades));
+    journalStorageError = "";
+    return true;
+  } catch (error) {
+    journalStorageError = error.message;
+    document.querySelector("#journalStatus").textContent = `Не удалось сохранить журнал: ${error.message}`;
+    return false;
+  }
+}
+
+function calcPlan() {
+  const capital = Number(document.querySelector("#capital").value);
+  const riskPercent = Number(document.querySelector("#riskPercent").value);
+  const leverage = Number(document.querySelector("#leverage").value);
+  const entry = Number(document.querySelector("#entryPrice").value);
+  const stop = Number(document.querySelector("#stopPrice").value);
+  const warning = document.querySelector("#calcWarning");
+  const clearResults = () => ["riskAmount", "positionSize", "positionValue", "marginRequired", "tp1", "tp2", "tp3"].forEach(id => {
+    document.querySelector(`#${id}`).textContent = "—";
+  });
+  if (!document.querySelector("#entryPrice").value || !document.querySelector("#stopPrice").value) {
+    warning.hidden = true;
+    currentPlan = null;
+    clearResults();
+    return;
+  }
+  const values = [capital, riskPercent, leverage, entry, stop];
+  if (values.some(value => !Number.isFinite(value) || value <= 0) || riskPercent < 0.1 || riskPercent > 10 || leverage > 125) {
+    warning.hidden = false;
+    warning.textContent = "Введите положительные значения. Риск: 0.1–10%, плечо: до 125×.";
+    currentPlan = null;
+    clearResults();
+    return;
+  }
+  const distance = Math.abs(entry - stop);
+  if (distance <= 0 || (tradeSide === "BUY" ? stop >= entry : stop <= entry)) {
+    warning.hidden = false;
+    warning.textContent = tradeSide === "BUY"
+      ? "Для LONG стоп должен быть ниже цены входа."
+      : "Для SHORT стоп должен быть выше цены входа.";
+    currentPlan = null;
+    clearResults();
+    return;
+  }
+  warning.hidden = true;
+  const riskAmount = capital * riskPercent / 100;
+  const riskSizedQuantity = riskAmount / distance;
+  const maxQuantity = capital * leverage / entry;
+  const quantity = Math.min(riskSizedQuantity, maxQuantity);
+  const notional = quantity * entry;
+  const margin = notional / leverage;
+  const actualRisk = quantity * distance;
+  const targets = [1, 2, 3].map(rMultiple => entry + (tradeSide === "BUY" ? 1 : -1) * distance * rMultiple);
+  currentPlan = {
+    exchange: currentExchange(), market: currentMarket(), symbol: symbolSelect.value || "—",
+    side: tradeSide, capital, riskPercent, leverage, entry, stop, riskAmount: actualRisk,
+    quantity, notional, margin, targets,
+  };
+  document.querySelector("#riskAmount").textContent = `${formatPrice(actualRisk)} USDT`;
+  document.querySelector("#positionSize").textContent = `${formatPrice(quantity)} ${currentPlan.symbol}`;
+  document.querySelector("#positionValue").textContent = `${formatPrice(notional)} USDT`;
+  document.querySelector("#marginRequired").textContent = `${formatPrice(margin)} USDT`;
+  targets.forEach((target, index) => {
+    document.querySelector(`#tp${index + 1}`).textContent = formatPrice(target);
+  });
+  const capped = riskSizedQuantity > maxQuantity;
+  warning.hidden = !capped;
+  if (capped) warning.textContent = `Размер ограничен доступной маржой при плече ${leverage}×; фактический риск ниже заданного.`;
+}
+
+function renderJournal() {
+  const rows = document.querySelector("#journalRows");
+  const trades = readJournal();
+  document.querySelector("#journalStatus").textContent = journalStorageError
+    ? `Ошибка доступа к локальному журналу: ${journalStorageError}`
+    : `${trades.length} записей · сохранено только в этом браузере`;
+  if (!trades.length) {
+    rows.innerHTML = '<tr><td colspan="7" class="muted">Сделок пока нет</td></tr>';
+    return;
+  }
+  rows.innerHTML = trades.map(trade => {
+    const date = new Date(trade.createdAt).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" });
+    const targets = trade.targets.map((target, index) =>
+      `<div class="${trade.hits[index] ? "hit" : ""}">TP${index + 1}: ${escapeHtml(formatPrice(target))} ${trade.hits[index] ? "✓" : ""}</div>`
+    ).join("");
+    const buttons = trade.targets.map((_, index) =>
+      `<button type="button" data-trade-id="${escapeHtml(trade.id)}" data-tp-index="${index}" aria-pressed="${trade.hits[index]}" title="${trade.hitAt?.[index] ? `Отмечен ${new Date(trade.hitAt[index]).toLocaleString("ru-RU")}` : ""}">${trade.hits[index] ? `TP${index + 1} достигнут` : `Отметить TP${index + 1}`}</button>`
+    ).join("");
+    return `<tr>
+      <td>${escapeHtml(date)}<br>${escapeHtml(trade.exchange)} · ${escapeHtml(trade.symbol)} · ${escapeHtml(trade.market)}</td>
+      <td class="${trade.side === "BUY" ? "positive" : "negative"}">${trade.side === "BUY" ? "LONG" : "SHORT"} · ${escapeHtml(trade.leverage)}×</td>
+      <td>${escapeHtml(formatPrice(trade.entry))}<br>SL ${escapeHtml(formatPrice(trade.stop))}</td>
+      <td>${targets}</td>
+      <td>${escapeHtml(formatPrice(trade.quantity))}<br>Риск ${escapeHtml(formatPrice(trade.riskAmount))} USDT</td>
+      <td>${buttons}</td>
+      <td><button type="button" data-delete-trade="${escapeHtml(trade.id)}">Удалить</button></td>
+    </tr>`;
+  }).join("");
+}
+
+function addPlanToJournal() {
+  if (!currentPlan) {
+    document.querySelector("#calcWarning").hidden = false;
+    document.querySelector("#calcWarning").textContent = "Сначала укажите корректные параметры сделки.";
+    return;
+  }
+  const trade = {
+    ...currentPlan,
+    id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    createdAt: new Date().toISOString(),
+    hits: [false, false, false],
+  };
+  const journal = readJournal();
+  journal.unshift(trade);
+  if (!saveJournal(journal)) return;
+  renderJournal();
+}
+
+function scanError(error) {
+  document.querySelector("#scannerStatus").textContent = `Сканирование не удалось: ${error.message}`;
+}
+
+async function fetchMarketTickers() {
+  const exchange = currentExchange();
+  const market = currentMarket();
+  if (exchange === "binance") {
+    const base = market === "futures" ? endpoints.binanceFutures : endpoints.binance;
+    const path = market === "futures" ? "/fapi/v1/ticker/24hr" : "/api/v3/ticker/24hr";
+    return (await getJson(base + path)).filter(item => item.symbol.endsWith("USDT"))
+      .map(item => ({ symbol: item.symbol, price: Number(item.lastPrice), change: Number(item.priceChangePercent), volume: Number(item.quoteVolume) }));
+  }
+  if (exchange === "bybit") {
+    const data = await getJson(queryUrl(endpoints.bybit, "/v5/market/tickers", {
+      category: market === "futures" ? "linear" : "spot",
+    }));
+    if (data.retCode !== 0) throw new Error(data.retMsg);
+    return data.result.list.filter(item => item.symbol.endsWith("USDT"))
+      .map(item => ({ symbol: item.symbol, price: Number(item.lastPrice), change: Number(item.price24hPcnt) * 100, volume: Number(item.turnover24h) }));
+  }
+  if (exchange === "okx") {
+    const data = await getJson(queryUrl(endpoints.okx, "/api/v5/market/tickers", {
+      instType: market === "futures" ? "SWAP" : "SPOT",
+    }));
+    if (data.code !== "0") throw new Error(data.msg);
+    return data.data.filter(item => item.instId.endsWith("USDT") || item.instId.endsWith("USDT-SWAP"))
+      .map(item => {
+        const price = Number(item.last);
+        const open = Number(item.open24h);
+        return { symbol: item.instId, price, change: open ? (price / open - 1) * 100 : 0, volume: Number(item.volCcy24h) * price };
+      });
+  }
+  if (exchange === "kraken") {
+    const [pairs, tickers] = await Promise.all([
+      getJson(endpoints.kraken + "/0/public/AssetPairs"),
+      getJson(endpoints.kraken + "/0/public/Ticker"),
+    ]);
+    if (pairs.error?.length || tickers.error?.length) throw new Error("Kraken returned an API error");
+    const pairNames = new Map(Object.entries(pairs.result).map(([key, item]) => [key, item.altname]));
+    return Object.entries(tickers.result).map(([key, item]) => {
+      const price = Number(item.c[0]);
+      const open = Number(item.o);
+      return { symbol: pairNames.get(key) || key, price, change: open ? (price / open - 1) * 100 : 0, volume: Number(item.v[1]) * price };
+    }).filter(item => item.symbol.endsWith("USD") || item.symbol.endsWith("USDT"));
+  }
+  const products = await getJson(endpoints.coinbase + "/products");
+  const productIds = products.filter(item => item.status === "online" && ["USD", "USDT"].includes(item.quote_currency))
+    .map(item => item.id);
+  const preferred = fallbacks.coinbase.filter(symbol => productIds.includes(symbol));
+  const selected = [...preferred, ...productIds.filter(symbol => !preferred.includes(symbol))].slice(0, 20);
+  const output = [];
+  for (let i = 0; i < selected.length; i += 5) {
+    const batch = selected.slice(i, i + 5);
+    const results = await Promise.all(batch.map(async symbol => {
+      const encoded = encodeURIComponent(symbol);
+      const [ticker, stats] = await Promise.all([
+        getJson(`${endpoints.coinbase}/products/${encoded}/ticker`),
+        getJson(`${endpoints.coinbase}/products/${encoded}/stats`),
+      ]);
+      const price = Number(ticker.price);
+      const open = Number(stats.open);
+      return { symbol, price, change: open ? (price / open - 1) * 100 : 0, volume: Number(stats.volume) * price };
+    }));
+    output.push(...results);
+  }
+  return output;
+}
+
+async function scanMarket() {
+  const button = document.querySelector("#scanButton");
+  const status = document.querySelector("#scannerStatus");
+  const rows = document.querySelector("#scannerRows");
+  button.disabled = true;
+  status.textContent = "Загружаю 24-часовые объёмы и движения рынка…";
+  try {
+    const minVolume = Math.max(0, Number(document.querySelector("#minVolume").value) || 0);
+    const minMove = Math.max(0, Number(document.querySelector("#minMove").value) || 0);
+    const tickers = await fetchMarketTickers();
+    const candidates = tickers.filter(item =>
+      Number.isFinite(item.price) && Number.isFinite(item.volume)
+      && item.volume >= minVolume && Math.abs(item.change) >= minMove
+    ).sort((a, b) => b.volume - a.volume).slice(0, 12);
+    if (!candidates.length) {
+      rows.innerHTML = '<tr><td colspan="5" class="muted">Под заданные фильтры монет не найдено</td></tr>';
+      status.textContent = `Проверено ${tickers.length} инструментов; измените фильтры или выберите другую биржу.`;
+      return;
+    }
+    status.textContent = `Проверяю технические сетапы для ${candidates.length} самых ликвидных пар…`;
+    const scored = [];
+    for (let i = 0; i < candidates.length; i += 4) {
+      const batch = candidates.slice(i, i + 4);
+      const results = await Promise.all(batch.map(async item => {
+        try {
+          const candles = await fetchCandles(item.symbol);
+          return { ...item, setup: analyze(candles) };
+        } catch {
+          return { ...item, setup: null };
+        }
+      }));
+      scored.push(...results);
+    }
+    rows.innerHTML = scored.map(item => {
+      const side = item.setup?.side === "BUY"
+        ? `LONG сетап · ${item.setup.score}`
+        : item.setup?.side === "SELL" ? `SHORT сетап · ${item.setup.score}` : "Нет подтверждения";
+      const sideClass = side.startsWith("LONG") ? "setup-long" : side.startsWith("SHORT") ? "setup-short" : "setup-neutral";
+      return `<tr>
+        <td><button type="button" class="pair-button" data-scan-symbol="${escapeHtml(item.symbol)}">${escapeHtml(item.symbol)}</button></td>
+        <td>${escapeHtml(formatPrice(item.price))}</td>
+        <td class="${item.change >= 0 ? "positive" : "negative"}">${item.change >= 0 ? "+" : ""}${item.change.toFixed(2)}%</td>
+        <td>${escapeHtml(formatPrice(item.volume))}</td>
+        <td class="${sideClass}">${side}</td>
+      </tr>`;
+    }).join("");
+    status.textContent = `Проверено ${tickers.length} пар; показаны ${scored.length} наиболее ликвидных по обороту с тех.оценкой на интервале ${intervalSelect.value}. Это кандидаты, не гарантированные точки входа.`;
+  } catch (error) {
+    scanError(error);
+    rows.innerHTML = `<tr><td colspan="5" class="muted">${escapeHtml(error.message)}</td></tr>`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function formatPrice(value) {
   return Number(value).toLocaleString("ru-RU", { maximumFractionDigits: 8 });
 }
@@ -258,6 +528,7 @@ function drawChart(candles) {
 
 function showAnalysis(symbol, candles, data) {
   window.lastCandles = candles;
+  activeAnalysis = { symbol, candles, data };
   const last = candles.at(-1)[4];
   const start = candles[Math.max(0, candles.length - 25)][4];
   const percent = start ? (last - start) / start * 100 : 0;
@@ -274,6 +545,16 @@ function showAnalysis(symbol, candles, data) {
   document.querySelector("#emas").textContent = `${formatPrice(data.ema20)} / ${formatPrice(data.ema50)}`;
   document.querySelector("#trend").textContent = `${formatPrice(data.atr)} / ${formatPrice(data.macd)}`;
   document.querySelector("#levels").textContent = `${formatPrice(data.stop)} / ${formatPrice(data.target)}`;
+  const zone = Math.max(data.atr * 0.15, data.price * 0.0001);
+  document.querySelector("#longSetup").textContent =
+    `${formatPrice(data.ema20 - zone)} – ${formatPrice(data.ema20 + zone)} · SL ориентир ${formatPrice(data.ema20 - zone - data.atr * 1.5)}`;
+  document.querySelector("#shortSetup").textContent =
+    `${formatPrice(data.ema20 - zone)} – ${formatPrice(data.ema20 + zone)} · SL ориентир ${formatPrice(data.ema20 + zone + data.atr * 1.5)}`;
+  document.querySelector("#entryPrice").value = data.ema20;
+  document.querySelector("#stopPrice").value = tradeSide === "BUY"
+    ? data.ema20 - data.atr * 1.5
+    : data.ema20 + data.atr * 1.5;
+  calcPlan();
   drawChart(candles);
 }
 
@@ -309,10 +590,12 @@ exchangeSelect.addEventListener("change", async () => {
   const futuresOption = marketSelect.querySelector('option[value="futures"]');
   futuresOption.disabled = noFutures;
   if (noFutures) marketSelect.value = "spot";
+  syncLeverageInput();
   await fetchSymbols();
   refresh();
 });
 marketSelect.addEventListener("change", async () => {
+  syncLeverageInput();
   await fetchSymbols();
   refresh();
 });
@@ -320,6 +603,63 @@ symbolSearch.addEventListener("input", renderSymbols);
 symbolSelect.addEventListener("change", refresh);
 intervalSelect.addEventListener("change", refresh);
 document.querySelector("#refresh").addEventListener("click", refresh);
+document.querySelectorAll(".direction").forEach(button => {
+  button.addEventListener("click", () => {
+    tradeSide = button.dataset.side;
+    document.querySelectorAll(".direction").forEach(item => item.classList.toggle("active", item === button));
+    if (activeAnalysis) {
+      const { data } = activeAnalysis;
+      document.querySelector("#entryPrice").value = data.ema20;
+      document.querySelector("#stopPrice").value = tradeSide === "BUY"
+        ? data.ema20 - data.atr * 1.5
+        : data.ema20 + data.atr * 1.5;
+    }
+    calcPlan();
+  });
+});
+["capital", "riskPercent", "leverage", "entryPrice", "stopPrice"].forEach(id => {
+  document.querySelector(`#${id}`).addEventListener("input", calcPlan);
+});
+document.querySelector("#addTrade").addEventListener("click", addPlanToJournal);
+document.querySelector("#scanButton").addEventListener("click", scanMarket);
+document.querySelector("#scannerRows").addEventListener("click", event => {
+  const button = event.target.closest("[data-scan-symbol]");
+  if (!button) return;
+  const symbol = button.dataset.scanSymbol;
+  if (!symbols.includes(symbol)) symbols.unshift(symbol);
+  symbolSearch.value = symbol;
+  renderSymbols();
+  symbolSelect.value = symbol;
+  refresh();
+});
+document.querySelector("#clearJournal").addEventListener("click", () => {
+  if (readJournal().length && window.confirm("Удалить все записи журнала из этого браузера?")) {
+    if (!saveJournal([])) return;
+    renderJournal();
+  }
+});
+document.querySelector("#journalRows").addEventListener("click", event => {
+  const hitButton = event.target.closest("[data-tp-index]");
+  const deleteButton = event.target.closest("[data-delete-trade]");
+  const trades = readJournal();
+  if (hitButton) {
+    const trade = trades.find(item => item.id === hitButton.dataset.tradeId);
+    if (!trade) return;
+    const index = Number(hitButton.dataset.tpIndex);
+    trade.hits[index] = !trade.hits[index];
+    trade.hitAt = trade.hitAt || {};
+    if (trade.hits[index]) trade.hitAt[index] = new Date().toISOString();
+    else delete trade.hitAt[index];
+    if (!saveJournal(trades)) return;
+    renderJournal();
+  } else if (deleteButton) {
+    if (!saveJournal(trades.filter(item => item.id !== deleteButton.dataset.deleteTrade))) return;
+    renderJournal();
+  }
+});
+renderJournal();
+syncLeverageInput();
+calcPlan();
 window.addEventListener("resize", () => drawChart(window.lastCandles || []));
 
 fetchSymbols().then(refresh);

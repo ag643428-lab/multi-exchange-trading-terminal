@@ -64,6 +64,79 @@
           <article><div class="card-label">ATR / MACD</div><div id="trend" class="metric small">—</div></article>
           <article><div class="card-label">Стоп / Цель*</div><div id="levels" class="metric small">—</div></article>
         </div>
+        <div class="entry-setups">
+          <div><strong class="setup-long">LONG · откат к EMA20</strong><span id="longSetup">—</span></div>
+          <div><strong class="setup-short">SHORT · ретест EMA20</strong><span id="shortSetup">—</span></div>
+        </div>
+        <section class="feature-section">
+          <div class="section-heading">
+            <div>
+              <h2>План сделки</h2>
+              <p>Расчётный вход у EMA20, стоп примерно в 1.5 ATR; уровни пересчитываются по рынку.</p>
+            </div>
+            <div class="direction-toggle">
+              <button type="button" class="direction active" data-side="BUY">LONG</button>
+              <button type="button" class="direction" data-side="SELL">SHORT</button>
+            </div>
+          </div>
+          <div class="calculator-fields">
+            <label>Капитал (USDT)<input id="capital" type="number" min="1" step="any" value="1000" /></label>
+            <label>Риск на сделку (%)<input id="riskPercent" type="number" min="0.1" max="10" step="0.1" value="1" /></label>
+            <label>Плечо (Futures)<input id="leverage" type="number" min="1" max="125" step="1" value="1" /></label>
+            <label>Вход<input id="entryPrice" type="number" min="0" step="any" /></label>
+            <label>Стоп-лосс<input id="stopPrice" type="number" min="0" step="any" /></label>
+          </div>
+          <div id="calcWarning" class="calc-warning" hidden></div>
+          <div class="calc-results">
+            <div><span>Риск деньгами</span><strong id="riskAmount">—</strong></div>
+            <div><span>Размер позиции</span><strong id="positionSize">—</strong></div>
+            <div><span>Объём позиции</span><strong id="positionValue">—</strong></div>
+            <div><span>Маржа с плечом</span><strong id="marginRequired">—</strong></div>
+          </div>
+          <div class="targets" id="targets">
+            <div class="target-row"><span>TP1 · 1R</span><strong id="tp1">—</strong></div>
+            <div class="target-row"><span>TP2 · 2R</span><strong id="tp2">—</strong></div>
+            <div class="target-row"><span>TP3 · 3R</span><strong id="tp3">—</strong></div>
+          </div>
+          <button type="button" class="primary-button" id="addTrade">Сохранить план в журнал</button>
+          <div class="muted note">Размер позиции считается из риска и расстояния до стопа; это расчётный план, ордер не выставляется. Тейки заданы на 1R/2R/3R и требуют ручного подтверждения. SHORT на Spot не исполняется — для короткой позиции нужен маржинальный или фьючерсный рынок.</div>
+        </section>
+        <section class="feature-section">
+          <div class="section-heading">
+            <div>
+              <h2>Поиск ликвидных монет и сетапов</h2>
+              <p>Сортировка по обороту; сетапы оцениваются индикаторами выбранного интервала.</p>
+            </div>
+            <button type="button" id="scanButton">Сканировать</button>
+          </div>
+          <div class="scan-controls">
+            <label>Минимальный оборот (USD)<input id="minVolume" type="number" min="0" step="any" value="1000000" /></label>
+            <label>Изменение за 24ч от (%)<input id="minMove" type="number" min="0" step="0.1" value="1" /></label>
+          </div>
+          <div id="scannerStatus" class="muted">Нажмите «Сканировать» для обновления кандидатов.</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Пара</th><th>Цена</th><th>24ч</th><th>Оборот USD</th><th>Кандидат</th></tr></thead>
+              <tbody id="scannerRows"><tr><td colspan="5" class="muted">Сканирование ещё не запускалось</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="feature-section">
+          <div class="section-heading">
+            <div>
+              <h2>Журнал сделок</h2>
+              <p>Локально сохраняет параметры сделки и ручные отметки достижения TP.</p>
+            </div>
+            <button type="button" class="secondary-button" id="clearJournal">Очистить журнал</button>
+          </div>
+          <div id="journalStatus" class="muted"></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Дата / пара</th><th>Сторона</th><th>Вход / SL</th><th>TP1 / TP2 / TP3</th><th>Размер / риск</th><th>Статус тейков</th><th></th></tr></thead>
+              <tbody id="journalRows"><tr><td colspan="7" class="muted">Сделок пока нет</td></tr></tbody>
+            </table>
+          </div>
+        </section>
         <div class="disclaimer">* Расчетные уровни и сигналы — только для ознакомления, не являются финансовой рекомендацией.</div>
       </section>
     </main>
